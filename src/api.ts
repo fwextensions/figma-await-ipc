@@ -30,7 +30,9 @@ type ConnectMessage = {
 type Message = CallMessage | ResponseMessage | ErrorMessage | ConnectMessage;
 
 const promisesByID: Record<number, DeferredPromise<any>> = {};
-const receiversByName: Record<string, ReceiverFn<unknown>> = {};
+	// a Map, not an object, so that names like "toString" or "__proto__" aren't
+	// found on a prototype when nothing is registered for them
+const receiversByName = new Map<string, ReceiverFn<unknown>>();
 const postQueue: Message[] = [];
 const receiveQueue = new Set<CallMessage>;
 let currentID = 0;
@@ -80,7 +82,7 @@ export function receive<R>(
 	name: string,
 	fn: ReceiverFn<R>)
 {
-	receiversByName[name] = fn;
+	receiversByName.set(name, fn);
 
 		// now that the new receiver has been registered, call it with any messages
 		// that have been queued for it.  we do this in a timeout so the code calling
@@ -93,7 +95,7 @@ export function receive<R>(
 		for (const message of [...receiveQueue]) {
 				// stop if ignore() was called after receive() or during an earlier
 				// await, leaving the remaining messages queued for the next receiver
-			if (!(name in receiversByName)) {
+			if (!receiversByName.has(name)) {
 				break;
 			}
 
@@ -117,7 +119,7 @@ export function receive<R>(
 export function ignore(
 	name: string)
 {
-	delete receiversByName[name];
+	receiversByName.delete(name);
 }
 
 	// add the environment-specific ways of sending/receiving messages
@@ -152,9 +154,10 @@ if (typeof window === "undefined") {
 async function handleCall(
 	message: CallMessage)
 {
-	if (message?.name in receiversByName) {
+	const receiver = receiversByName.get(message?.name);
+
+	if (receiver) {
 		const { id, name, data } = message;
-		const receiver = receiversByName[name];
 
 		try {
 			const response = await receiver(...data);
