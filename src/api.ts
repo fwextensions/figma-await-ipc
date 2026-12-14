@@ -58,8 +58,9 @@ export function call<T>(
 	const id = currentID++;
 	const promise = new DeferredPromise<T>();
 
-	promisesByID[id] = promise;
+		// post() throws if the data can't be sent, so only track the promise after it
 	post({ type: "call", id, name, data });
+	promisesByID[id] = promise;
 
 	return promise;
 }
@@ -111,6 +112,13 @@ if (typeof window === "undefined") {
 		if (isConnected) {
 			figma.ui.postMessage(message);
 		} else {
+				// if the message can't be sent, throw now, as postMessage() will once
+				// we're connected, rather than when the UI connects.  not every
+				// environment lets us check.
+			if (typeof structuredClone === "function") {
+				structuredClone(message);
+			}
+
 			postQueue.push(message);
 		}
 	};
@@ -230,9 +238,17 @@ function handleConnect()
 {
 	isConnected = true;
 
-	if (postQueue.length) {
-		postQueue.forEach((message) => post(message));
-		postQueue.length = 0;
+		// send the calls that were made before the UI connected.  each is sent on
+		// its own, so one that can't be sent rejects its own call without holding
+		// up the ones behind it.
+	for (const message of postQueue.splice(0)) {
+		try {
+			post(message);
+		} catch (error) {
+			if (message.type === "call") {
+				handleError({ ...message, type: "error", errorJSON: serializeError(error) });
+			}
+		}
 	}
 }
 
