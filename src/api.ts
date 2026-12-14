@@ -34,7 +34,8 @@ const promisesByID: Record<number, DeferredPromise<any>> = {};
 	// found on a prototype when nothing is registered for them
 const receiversByName = new Map<string, ReceiverFn<unknown>>();
 const postQueue: Message[] = [];
-const receiveQueue = new Set<CallMessage>;
+	// the calls that have arrived and that no receiver has run yet, oldest first
+const receiveQueue: CallMessage[] = [];
 let currentID = 0;
 let post: (message: Message) => void;
 let isConnected = false;
@@ -86,28 +87,9 @@ export function receive<R>(
 
 		// now that the new receiver has been registered, call it with any messages
 		// that have been queued for it.  we do this in a timeout so the code calling
-		// receive() doesn't have to await the result.
-		// the queue is copied when this timeout fires, not when receive() is called.
-		// iterating a copy matters because handleCall() re-queues a message whose
-		// receiver has gone away, and re-adding to a Set while iterating it would
-		// loop forever.
-	setTimeout(async () => {
-		for (const message of [...receiveQueue]) {
-				// stop if ignore() was called after receive() or during an earlier
-				// await, leaving the remaining messages queued for the next receiver
-			if (!receiversByName.has(name)) {
-				break;
-			}
-
-				// another drain for this name, from a second receive() call, may have
-				// handled this message while we were awaiting, so skip it if it's no
-				// longer in the live queue
-			if (message.name === name && receiveQueue.has(message)) {
-				receiveQueue.delete(message);
-				await handleCall(message);
-			}
-		}
-	});
+		// receive() doesn't have to await the result, and so an ignore() or another
+		// receive() that follows immediately decides who gets them.
+	setTimeout(deliverQueuedCalls);
 }
 
 /**
@@ -143,7 +125,7 @@ if (typeof window === "undefined") {
 		const pluginMessage = data?.pluginMessage;
 
 		if (pluginMessage && typeof pluginMessage === "object") {
-			return handleMessage(pluginMessage);
+			handleMessage(pluginMessage);
 		}
 	});
 
@@ -151,24 +133,43 @@ if (typeof window === "undefined") {
 	post({ type: "connect" });
 }
 
-async function handleCall(
+function handleCall(
 	message: CallMessage)
 {
-	const receiver = receiversByName.get(message?.name);
+		// every call joins the queue, even when a receiver is registered for it, so
+		// that it can't overtake calls to the same name that are still waiting there
+	receiveQueue.push(message);
+	deliverQueuedCalls();
+}
 
-	if (receiver) {
-		const { id, name, data } = message;
+/**
+ * Hands each queued call whose name has a receiver to that receiver, oldest
+ * first, without waiting for one to be answered before starting the next.  The
+ * rest stay queued, in order, until a receiver is registered for them.
+ */
+function deliverQueuedCalls()
+{
+	for (const message of receiveQueue.splice(0)) {
+		const receiver = receiversByName.get(message.name);
 
-		try {
-			const response = await receiver(...data);
-
-			post({ type: "response", id, name, data: response });
-		} catch (error) {
-			post({ type: "error", id, name, errorJSON: serializeError(error) });
+		if (receiver) {
+			respond(message, receiver);
+		} else {
+			receiveQueue.push(message);
 		}
-	} else {
-			// queue this message until a receiver is registered for it
-		receiveQueue.add(message);
+	}
+}
+
+async function respond(
+	{ id, name, data }: CallMessage,
+	receiver: ReceiverFn<unknown>)
+{
+	try {
+		const response = await receiver(...data);
+
+		post({ type: "response", id, name, data: response });
+	} catch (error) {
+		post({ type: "error", id, name, errorJSON: serializeError(error) });
 	}
 }
 
@@ -196,7 +197,7 @@ function serializeError(
 function handleResponse(
 	message: ResponseMessage)
 {
-	if (message?.id in promisesByID) {
+	if (message.id in promisesByID) {
 		const { id, data } = message;
 		const promise = promisesByID[id];
 
@@ -208,7 +209,7 @@ function handleResponse(
 function handleError(
 	message: ErrorMessage)
 {
-	if (message?.id in promisesByID) {
+	if (message.id in promisesByID) {
 		const { id, errorJSON } = message;
 		const promise = promisesByID[id];
 
@@ -235,7 +236,7 @@ function handleConnect()
 	}
 }
 
-async function handleMessage(
+function handleMessage(
 	message: Message)
 {
 	if (!message || typeof message !== "object") {
@@ -244,7 +245,7 @@ async function handleMessage(
 
 	switch (message.type) {
 		case "call":
-			await handleCall(message);
+			handleCall(message);
 			break;
 
 		case "response":
